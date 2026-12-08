@@ -18,7 +18,7 @@ The project was designed for FTMO and other cTrader environments. It supports mu
 | Session-specific raw storage paths | Implemented and tested |
 | Token refresh and nested-config persistence | Implemented and tested |
 
-`The Timestamp Bottleneck`: This recorder uses Python's time.time_ns(). Because the Twisted reactor runs in user-space, there is an inherent software jitter of 10–50 milliseconds between when the network card receives the packet and when Python stamps it. We accept this limitation for medium-frequency strategies. Implementing kernel-level hardware timestamping (SO_TIMESTAMPNS) is reserved for future high-frequency trading (HFT) optimizations using Rust.
+**The Timestamp Bottleneck**: This recorder uses Python's time.time_ns(). Because the Twisted reactor runs in user-space, there is an inherent software jitter of 10–50 milliseconds between when the network card receives the packet and when Python stamps it. We accept this limitation for medium-frequency strategies. Implementing kernel-level hardware timestamping (SO_TIMESTAMPNS) is reserved for future high-frequency trading (HFT) optimizations using Rust.
 
 ## Main features
 
