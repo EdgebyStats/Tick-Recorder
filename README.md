@@ -121,7 +121,7 @@ Inbound protobuf payloads
         ├── session.md
         ├── protocol.md
         ├── buffer_file.md
-        └── trading.md
+
 ```
 
 ## Quick start on Linux
