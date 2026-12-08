@@ -1,306 +1,487 @@
-# Tick Recorder
+# cTrader Logical-Session Tick Recorder
 
-A production-grade. multi-broker tick recorder built on cTrader Open API + Python Twisted. Handles Millions ticks per day with DST-safe time zone rollover and buffered I/O. Captures the live price feed of one or more cTrader accounts (FTMO free trials, paid challenges, True ECN etc.) byte-for-byte, with daily-rolling files, async I/O, and crash-safe critical event logging.
+A Twisted-based market-data recorder for one or more cTrader Open API accounts, with independently supervised logical sessions, account-local lifecycle state, raw protobuf payload capture, and a foundational strategy/risk pipeline for a future trading bot.
 
-"Note: This project is actively being built in public. Code reviews, architectural suggestions, and pull requests are highly welcome. Let's build better trading infrastructure together."
+The project was designed for FTMO and other cTrader environments. It supports multiple logical sessions such as `fx-live`, `metals-demo`, and `indices-demo`, including several independent sessions connected to the same `demo` or `live` environment.
 
-📅 Timezone & Timestamp Strategy
-This recorder uses a strict, DST-safe timezone strategy to ensure data aligns perfectly with prop firm trading days.
+>**Linux environment with Python 3.12** is the recommended deployment platform. Windows and macOS have not been validated.
 
-Default Timezone: The default firm_timezone for all accounts is set to Europe/Prague. We intentionally apply the FTMO timezone to True ECN demo accounts (IC Markets, Pepperstone) so that daily file rollovers match the base firm we are comparing against. If you want to record data with a different timezone, you can easily change the firm_timezone field in config.json.
+## Current status
 
-The Nanosecond Safety Net: Even if timezone configuration is overlooked, the raw UTC nanosecond timestamp (recv_ns) is recorded in every row. This allows you to easily separate and reconstruct specific day data during post-processing or backtesting.
+| Area | Status |
+|---|---|
+| Nested logical-session configuration | Implemented and tested |
+| Multiple sessions using the same environment | Implemented and tested |
+| TCP/TLS/application/account lifecycle | Implemented and tested |
+| Raw spot and depth payload capture | Implemented |
+| UTC daily rollover for raw spot files | Implemented |
+| Session-specific raw storage paths | Implemented and tested |
+| Token refresh and nested-config persistence | Implemented and tested |
 
-The Timestamp Bottleneck: This recorder uses Python's time.time_ns(). Because the Twisted reactor runs in user-space, there is an inherent software jitter of 10–50 milliseconds between when the network card receives the packet and when Python stamps it. We accept this limitation for medium-frequency strategies. Implementing kernel-level hardware timestamping (SO_TIMESTAMPNS) would require forking the cTrader SDK and is reserved for future high-frequency trading (HFT) optimizations.
+## Main features
 
----
+### Logical sessions, not just demo/live
 
-## Quick Start
+Each configured session has three separate identities:
 
-### 1. Install dependencies
+- **Session key:** unique routing, storage, logging, and coordination identity, such as `fx-demo`.
+- **Environment:** `demo` or `live`; selects the cTrader endpoint and expected account type.
+- **Strategy group:** selects strategy factories, such as `fx`, `metals`,`indices` or any other.
+
+Every session owns a separate `HostSession`, client connection, reconnection supervisor, connection generation, and account collection. Two sessions using same environment do not share connection state or raw output files.
+
+### Independent account lifecycle
+
+- Application authentication is distinct from account authentication.
+- Each account has independent discovery, authorization, metadata, subscription, readiness, retry, and fatal states.
+- One account's failure does not force healthy accounts on the same connection to reconnect.
+- `can_trade(account)` is a fail-closed readiness check, not a complete trading-risk decision.
+
+### Stale-callback protection
+
+- Every physical connection receives a new generation.
+- Health probes and request responses validate generation and transport identity.
+- Disconnect cleanup is idempotent and ignores stale or duplicate notifications.
+- Pending requests, retry timers, retry sleeps, and bootstrap work are tracked and cancelled during cleanup.
+- Account setup begins after TLS readiness, not immediately after TCP connection establishment.
+
+### Buffered raw storage
+
+- Spot and depth payloads are stored separately by logical session.
+- Each record contains a wall-clock receive timestamp and the original protobuf payload bytes.
+- Raw spot writes use ping-pong buffers and Twisted worker threads rather than performing every disk write on the reactor.
+- Raw spot files roll over at UTC day boundaries using the receive timestamp.
+- Critical events and metadata use tracked worker-thread writes with `fsync`.
+- Refreshed OAuth tokens are persisted through atomic config replacement with a `.bak` backup.
+
+## Architecture
+
+```text
+config.json
+    |
+    v
+Recorder
+    |-- sessions_by_key: session key -> HostSession
+    |-- session_groups: session key -> strategy group
+    |
+    +-- fx-demo HostSession ----> demo endpoint
+    |       |-- FX account A
+    |       |-- FX account B
+    |
+    +-- metals-demo HostSession -> demo endpoint
+    |       |-- Metals account A
+    |
+    +-- indices-live HostSession -> live endpoint
+            |-- Indices account A
+
+Inbound protobuf payloads
+    |
+    +-- raw spot/depth payloads -> SharedStorage -> session-specific files
+```
+
+### Project layout
+
+```text
+.
+├── config.example.json
+└── tick__recorder/
+    ├── main.py
+    ├── cli/
+    │   ├── parser.py
+    │   └── commands.py
+    ├── config/
+    │   ├── schema.py
+    │   └── loader.py
+    ├── core/
+    │   ├── account.py
+    │   ├── api_error.py
+    │   ├── retry_policy.py
+    │   └── session_deps.py
+    ├── network/
+    │   ├── protocol.py
+    │   └── host_session/
+    │       ├── session.py
+    │       ├── session_states.py
+    │       ├── account_setup.py
+    │       ├── health_monitor.py
+    │       ├── inbound_message_handler.py
+    │       └── token_refresh.py
+    ├── recorder/
+    │   ├── recorder.py
+    │   └── inspect.py
+    ├── storage/
+    │   ├── buffered_file.py
+    │   ├── storage.py
+    │   └── constants.py
+    ├── utility/
+    └── docs/
+        ├── config.md
+        ├── session.md
+        ├── protocol.md
+        ├── buffer_file.md
+        └── trading.md
+```
+
+## Quick start on Linux
+
+### 1. Create and activate a virtual environment
+
+Python 3.12 is the tested version.
 
 ```bash
-pip install pydantic twisted ctrader-open-api protobuf tzdata
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
 ```
-Note: Install tzdata if your host machine is windows. 
 
-### 2. Create a config file
+### 2. Install dependencies
 
-Copy `config.example.json` and fill in your cTrader Open API credentials:
+```bash
+python -m pip install \
+  "pydantic>=2,<3" \
+  "twisted==24.3.0" \
+  "service-identity==24.1.0" \
+  "ctrader-open-api"
+```
+
+`service-identity` is recommended for proper TLS hostname verification. Installing higher version of service-identity will raise the conflict with ctrader-open-api dependency.
+
+### 3. Create the recorder configuration
+
+```bash
+cp config.example.json config.json
+chmod 600 config.json
+```
+
+Edit `config.json` and replace every placeholder with your own credentials, account logins, and broker-specific symbol names.
+
+You need:
+
+- An Open API application `client_id` and `client_secret`.
+- An OAuth access token and refresh token authorized for each configured account. Multiple account can share same access Token and refresh token under one cTrader ID. Just copy paste them into each account. 
+- The numeric cTrader `traderLogin` for each account.
+
+Open API application registration and documentation are available at [openapi.ctrader.com](https://openapi.ctrader.com/).
+
+### 4. Start recording
+
+Run from the directory containing the `tick__recorder` package:
+
+```bash
+python -m tick__recorder.main record config.json
+```
+
+Use `Ctrl+C` to initiate reactor and recorder shutdown. The shutdown path stops session work, drains tracked raw-spot buffers, waits for tracked storage writes, and closes storage.
+
+### 5. Inspect a raw file
+
+```bash
+python -m tick__recorder.main inspect \
+  ticks/raw/fx-demo/2026-12-04.bin \
+  --limit 100
+```
+
+`--limit` accepts a positive integer. If omitted, the CLI displays up to 50 records.
+
+## Configuration
+
+Configuration is validated with Pydantic v2 before any session starts. Unknown fields, missing values, invalid timezones, duplicate identities.
+
+### Minimal logical-session example
 
 ```json
-{
+{ 
+  "_comment": "BOTH TELEGRAM FILEDS ARE OPTIONAL",
+  "telegram_bot_id": "YOUR_TELEGRAM_BOT_ID",
+  "telegram_chat_id": "YOUR_TELEGRAM_CHAT_ID",
   "client_id": "YOUR_OPEN_API_CLIENT_ID",
   "client_secret": "YOUR_OPEN_API_CLIENT_SECRET",
   "data_dir": "ticks",
-  "accounts": [
+  "_comment": "STRATEGY_GROUP IS JUST PLACEHOLDER FOR FUTURE TRADING ACTIVITIES, LEAVE ANYTHING FOR RECORDING TICKS",
+  "sessions": [
     {
-      "label": "free_trial",
-      "login": 1234567,
-      "host": "demo",
-      "firm_timezone": "Europe/Prague",
-      "access_token": "ACCESS_TOKEN_FOR_THIS_ACCOUNT",
-      "refresh_token": "REFRESH_TOKEN_FOR_THIS_ACCOUNT",
-      "symbols": ["EURUSD", "GBPUSD", "XAUUSD", "US30.cash"]
+      "key": "fx-live",
+      "environment": "live",
+      "strategy_group": "fx",
+      "accounts": [
+        {
+          "label": "fx_account_1",
+          "login": 1000001,
+          "access_token": "ACCESS_TOKEN",
+          "refresh_token": "REFRESH_TOKEN",
+          "firm_timezone": "Europe/Prague",
+          "symbols": ["EURUSD", "GBPUSD"]
+        }
+      ]
+    },
+    {
+      "key": "metals-demo",
+      "environment": "demo",
+      "strategy_group": "metals",
+      "accounts": [
+        {
+          "label": "metals_account_1",
+          "login": 1000002,
+          "access_token": "ACCESS_TOKEN",
+          "refresh_token": "REFRESH_TOKEN",
+          "firm_timezone": "Europe/Prague",
+          "symbols": ["XAUUSD", "XAGUSD"]
+        }
+      ]
     }
   ]
 }
 ```
 
-Get your `client_id` / `client_secret` by registering an Open API application
-at https://openapi.ctrader.com/ — approval usually takes 1-3 business days.
-
-Get per-account `access_token` / `refresh_token` via the cTrader OAuth flow
-(see cTrader Open API docs).
-
-### 3. Start recording
-
-```bash
-python -m tick_recorder.main record config.json
-```
-
-Press Ctrl+C to stop. The shutdown sequence drains all in-memory buffers to
-disk and closes sockets cleanly — no data is lost.
-
-### 4. Inspect recorded data
-
-```bash
-# Print first 100 frames from a raw .bin file
-python -m tick_recorder.main inspect ticks/raw/demo/2026-10-29.bin --limit 100
-
-# Print ALL frames (use with caution on large files)
-python -m tick_recorder.main inspect ticks/raw/demo/2026-10-29.bin --limit 0
-```
-
----
-
-## Configuration Reference
-
-The config file is validated by Pydantic on load. Typos produce clear errors
-before the recorder starts; the process exits with a message like:
-
-```
-invalid config in config.json:
-  accounts.1: Field required (access_token)
-  accounts.1: Extra inputs are not permitted (acces_token)
-```
+Add more account objects to a session for same-group accounts, or add more session objects for independent logical groups. A nine-account FX/metals/indices arrangement can be represented by three sessions with three accounts each.
 
 ### Top-level fields
 
-| Field           | Type     | Required | Default       | Description                          |
-|-----------------|----------|----------|---------------|--------------------------------------|
-| `client_id`     | string   | yes      | —             | Open API application client ID       |
-| `client_secret` | string   | yes      | —             | Open API application client secret   |
-| `accounts`      | array    | yes      | —             | List of accounts (min 1)             |
-| `data_dir`      | string   | no       | `ticks`       | Where to write recorded data         |
+| Field | Type | Required | Default | Description |
+|---|---|---:|---|---|
+| `client_id` | string | yes | — | cTrader Open API application ID |
+| `client_secret` | string | yes | — | cTrader Open API application secret |
+| `sessions` | array | yes | — | One or more logical session definitions |
+| `data_dir` | string | no | `ticks` | Root directory for recorded data |
+| `telegram_bot_token` | string or null | no | `null` | Optional Telegram alert bot token |
+| `telegram_chat_id` | string, integer, or null | no | `null` | Optional Telegram alert destination |
 
-### Per-account fields
+### Session fields
 
-| Field           | Type     | Required | Default | Description                              |
-|-----------------|----------|----------|---------|------------------------------------------|
-| `label`         | string   | yes      | —       | Unique identifier (no slashes/spaces)   |
-| `login`         | integer  | yes      | —       | cTrader login (traderLogin)             |
-| `host`          | string   | no       | `demo`  | `demo` or `live` (case-insensitive)     |
-| `access_token`  | string   | yes      | —       | OAuth access token for this account     |
-| `refresh_token` | string   | no       | `""`    | OAuth refresh token (for auto-renewal)  |
-| `symbols`       | array    | yes      | —       | List of symbol names (min 1)            |
+| Field | Type | Required | Description |
+|---|---|---:|---|
+| `key` | string | yes | Globally unique logical session key |
+| `environment` | `demo` or `live` | yes | cTrader environment; case is normalized to lowercase |
+| `strategy_group` | string | yes | Strategy-factory group used by the trading coordinator |
+| `accounts` | array | yes | One or more accounts owned by this session |
+
+### Account fields
+
+| Field | Type | Required | Default | Description |
+|---|---|---:|---|---|
+| `label` | string | yes | — | Globally unique account label |
+| `login` | positive integer | yes | — | Numeric cTrader `traderLogin` |
+| `access_token` | string | yes | — | OAuth access token for this account |
+| `refresh_token` | string | yes | — | OAuth refresh token for automatic renewal |
+| `symbols` | string array | yes | — | One or more broker-specific symbol names |
+| `firm_timezone` | IANA timezone | no | `Europe/Prague` | Validated account/firm timezone metadata |
+
+Symbol entries are stripped and deduplicated while preserving their first-seen order. Blank symbols are rejected.
+
+**Raw file rollover is currently UTC-based.** `firm_timezone` does not change the raw file's day boundary. `firm_timezone` is only necessary for calculating the exact drawdown (DD) daily reset timeline. 
+
+### Identity and isolation rules
+
+The loader rejects:
+
+- Duplicate session keys.
+- Duplicate account labels anywhere in the file.
+- The same `(environment, login)` assigned more than once.
+- Empty session account lists.
+- Invalid session keys, strategy groups, or account labels.
+- A legacy account-level `host` field.
+- The legacy top-level `accounts` array.
+
+Session keys, strategy groups, and account labels may contain letters, digits, underscores, and hyphens. Session keys must be path-safe because they become raw-storage directory names.
 
 ### Inline documentation fields
 
-Any field starting with `_` is silently stripped before validation. This
-lets you add comments to your config:
+Fields beginning with `_` are removed before validation, so JSON documentation fields such as `_comment` are allowed:
 
 ```json
 {
-  "label": "paid_challenge",
-  "_comment": "host must be exactly 'demo' or 'live'",
-  ...
+  "_comment": "This session contains the demo FX accounts.",
+  "key": "fx-demo",
+  "environment": "demo",
+  "strategy_group": "fx",
+  "accounts": []
 }
 ```
 
----
+The example above is illustrative only: `accounts` must not be empty in a real configuration. Underscored fields are not preserved when the configuration is saved.
 
-## Output Directory Layout
+## Output layout
 
-```
+```text
 <data_dir>/
 ├── raw/
-│   ├── demo/
-│   │   └── 2026-10-29.bin          # Every server frame, byte-for-byte
-│   └── live/
-│       └── 2026-10-29.bin
-├── spots/
-│   ├── free_trial/
-│   │   └── 2026-10-29.csv          # One row per ProtoOASpotEvent
-│   └── paid_challenge/
-│       └── 2026-10-29.csv
-├── events/
-│   └── 2026-10-29.jsonl            # All events (routine + critical), chronological
-├── meta/
-│   ├── free_trial/
-│   │   └── 2026-10-29T12-34-56Z_session.json  # Snapshot per (re)connect
-│   └── paid_challenge/
-│       └── 2026-10-29T12-34-56Z_session.json
-└── critical_events.jsonl           # Critical events only (sync writes, durable)
+│   ├── fx-live/
+│   │   └── 2026-12-04.bin
+│   ├── metals-demo/
+│   │   └── 2026-12-04.bin
+│   └── depth/
+│       ├── fx-live/
+│       │   └── 2026-12-04.bin
+│       └── metals-demo/
+│           └── 2026-12-04.bin
+├── meta_fx_account_1.jsonl
+├── meta_metals_account_1.jsonl
+└── critical_events.jsonl
 ```
 
-All files roll over daily at 00:00 UTC. Days are determined by the receive
-timestamp of the data, not by file-creation time — keep NTP synced on the
-host machine.
+Raw directories use the **session key**, not merely `demo` or `live`.
 
-### File formats
+### Raw binary format
 
-**`raw/*.bin`** — binary, packed records:
+Each spot or depth record is stored as:
 
-```
-int64  recv_ns      (receive time in nanoseconds since epoch)
-uint32 len          (frame length in bytes)
-bytes  frame        (raw protobuf frame, exactly len bytes)
-... (repeat)
+```text
+little-endian int64   recv_ns   Receive time in nanoseconds since Unix epoch
+little-endian uint32  length    Payload length in bytes
+bytes                 payload   Original protobuf event payload
+... repeated
 ```
 
-**`spots/*.csv`** — text, one row per spot event:
+The receive timestamp is wall-clock time. Elapsed-time health measurements use the monotonic clock separately.
 
-```
-recv_ns, server_ts_ms, symbol_id, symbol, bid, ask, session_close
-```
+Raw spot day rollover uses the UTC day containing `recv_ns`, not the file-creation time. Keep the host clock synchronized. You can use chrony for clock synchronization.
 
-**`events/*.jsonl`** and **`critical_events.jsonl`** — one JSON object per line:
+## Clock Synchronization
 
-```json
-{"utc": "2026-10-29T12:34:56.789Z", "event": "subscribed", "label": "free_trial", "symbols": ["EURUSD", "GBPUSD"]}
-```
+This project requires accurate system time to prevent authentication, TLS, or distributed consensus issues. Ensure `chrony` is installed and running on your Linux host before proceeding.
 
-Critical events (server errors, account setup failures, disconnects, etc.)
-are written synchronously to `critical_events.jsonl` so they survive even a
-hard crash. Routine events are buffered in RAM and flushed once per second
-to `events/<date>.jsonl`.
+### 1. Install and Enable Chrony
 
----
+* **Ubuntu / Debian:**
+  ```bash
+  sudo apt update && sudo apt install -y chrony
+  sudo systemctl enable --now chrony
+  ```
 
-## Architecture
+* **RHEL / Rocky / AlmaLinux / Fedora:**
+  ```bash
+  sudo dnf install -y chrony
+  sudo systemctl enable --now chronyd
+  ```
 
-```
-tick_recorder/
-├── main.py                          # CLI entry point
-├── config/
-│   ├── schema.py                    # Pydantic models (RecorderConfig, AccountConfig)
-│   └── loader.py                    # load_config() + save_config() (atomic, with .bak)
-├── core/
-│   ├── account.py                   # Account dataclass + from_config()
-│   ├── session_deps.py              # SessionDeps (injection contract)
-│   └── retry_policy.py              # RetryPolicy + ApiError
-├── storage/
-│   ├── buffered_file.py             # BufferedDailyFile (RAM-buffered, daily-rolling)
-│   ├── storage.py                   # Storage (single I/O gateway)
-│   └── constants.py                 # Timeouts, buffer sizes, file headers
-├── network/
-│   ├── protocol.py                  # RecordingProtocol (TcpProtocol subclass)
-│   └── host_session/
-│       ├── session.py               # HostSession — lifecycle + call()
-│       ├── handlers.py              # MessageHandlerMixin — dispatch + 5 handlers
-│       ├── setup.py                 # AccountSetupMixin — auth + symbol subscribe
-│       └── auth.py                  # AuthMixin — token refresh
-├── recorder/
-│   ├── recorder.py                  # Recorder — top-level orchestrator
-│   └── inspect.py                   # inspect_raw() utility
-└── cli/
-    ├── parser.py                    # argparse setup
-    └── commands.py                  # _run_record, _run_inspect
-```
+### 2. Verify Synchronization
 
-### Key design decisions
-
-- **Twisted, single-threaded reactor.** No locks, no thread
-  synchronization. All I/O is non-blocking via `LoopingCall` and
-  `inlineCallbacks`.
-- **BufferedDailyFile.** Routine writes accumulate in a `bytearray` and
-  flush once per second — eliminates per-event disk blocking on the
-  reactor.
-- **Critical events split.** Rare but important events (errors,
-  disconnects) are written synchronously to a separate file so they
-  survive hard crashes.
-- **Mixin pattern for HostSession.** One class, four files — handlers,
-  setup, auth, and lifecycle are kept separate for readability but
-  share `self` cleanly via Python's MRO.
-- **Generation counter.** Each (re)connection bumps `generation`;
-  in-flight setup tasks check it to avoid stomping on a newer
-  connection's state.
-- **Pydantic v2 config.** Typos are caught at load time with clear
-  error messages; `_comment` fields are silently stripped.
-
----
-
-## Events Reference
-
-The recorder logs these events to `events/<date>.jsonl`:
-
-### Lifecycle events
-- `starting` — Recorder.start() called
-- `stopping` — shutdown initiated
-- `shutdown_complete` — clean shutdown finished
-
-### Connection events
-- `connected` — TCP connection to cTrader host established
-- `disconnected` — TCP connection lost
-- `app_authorised` — Open API application authenticated
-- `app_auth_failed` — application auth failed (bad credentials)
-
-### Per-account events
-- `account_authorised` — account access token accepted
-- `account_setup_failed` — setup raised an exception (will retry)
-- `account_disconnected_by_server` — cTrader disconnected this account
-- `subscribed` — spot subscription active for this account
-- `spots_resumed` — spots flowing again after silence
-- `no_spots` — no spots received for `SILENCE_ALERT_MIN` minutes
-- `token_invalidated` — access token invalidated by server
-- `token_refreshed` — refresh token used to get a new access token
-
-### Other events
-- `symbol_not_found` — a configured symbol doesn't exist on this account
-- `client_disconnected_by_server` — cTrader forced a client disconnect
-- `server_error` — unsolicited error from cTrader
-- `session_stop_failed` — exception during shutdown (rare)
-
-Critical events (also written synchronously to `critical_events.jsonl`):
-`server_error`, `account_setup_failed`, `app_auth_failed`,
-`token_invalidated`, `no_spots`, `disconnected`.
-
----
-
-## Operational Notes
-
-### VPS requirements
-- Linux VPS (Ubuntu 22.04+ recommended)
-- 1 GB RAM minimum (cTrader connections use ~200 MB)
-- 10 GB disk per month per account (rough estimate for tick recording)
-- Location: London or New York (close to cTrader servers, lower latency)
-
-### Time sync
-Keep NTP running. Day rollover uses receive-time nanoseconds, so clock
-skew will misfile ticks into the wrong daily file.
+Confirm that `chrony` is actively syncing with an upstream NTP source:
 
 ```bash
-sudo systemctl enable systemd-timesyncd
-sudo systemctl start systemd-timesyncd
+chronyc tracking
+timedatectl status
 ```
 
-### Running as a service (systemd)
+Ensure `System clock synchronized: yes` appears in the output. If your system clock has drifted significantly, force an immediate sync:
 
-Create `/etc/systemd/system/tick-recorder.service`:
+```bash
+sudo chronyc -a makestep
+```
+
+
+### Metadata
+
+`meta_<account_label>.jsonl` contains account and symbol metadata captured during setup. Records include the logical session, environment, generation, account details, and symbol information.
+
+### Routine and critical events
+
+Routine events go to the configured application logger, normally the systemd journal when deployed using the example service below.
+
+Critical events are also appended to `critical_events.jsonl` through tracked worker-thread writes using `flush` and `fsync`. Session-related events carry both `session` and `host` fields, where `host` means the demo/live environment.
+
+## Connection and readiness model
+
+A `HostSession` has its own physical lifecycle:
+
+```text
+DISCONNECTED
+    -> CONNECTING
+    -> TLS_HANDSHAKE
+    -> APP_AUTH
+    -> ACCOUNT_SETUP
+    -> ACTIVE
+```
+
+It can also enter `STOPPING`, `STOPPED`, or `FATAL`.
+
+An account separately progresses through:
+
+```text
+NOT_READY
+    -> DISCOVERING
+    -> AUTHORIZING
+    -> LOADING_METADATA
+    -> SUBSCRIBING
+    -> READY
+```
+
+Account repair can move an account through `RETRY_WAIT` or `FATAL` without collapsing every other account's state.
+
+`can_trade(account)` requires all of the following:
+
+- The host session is `ACTIVE`.
+- There is a current connection generation.
+- The session is not stopping.
+- The client reports a connection.
+- The exact account belongs to that session.
+- The account is `READY`.
+
+This permission covers connection/account readiness only. Strategy checks, risk limits, rollover policy, position rules, execution validation, and broker outcomes remain separate concerns.
+
+## Event reference
+
+Frequently emitted events include:
+
+| Event | Meaning |
+|---|---|
+| `STARTING` | A logical session is starting |
+| `TCP_CONNECTED` | A new physical connection and generation were accepted |
+| `APP_AUTHORIZED` | Open API application authentication succeeded |
+| `ACCOUNT_AUTHORIZED` | Account authentication succeeded |
+| `ACCOUNT_RETRY_SCHEDULED` | Account-local setup repair was scheduled |
+| `ACCOUNT_FATAL` | One account entered a fatal setup state |
+| `ACCOUNT_DISCONNECTED_BY_SERVER` | The server disconnected one account |
+| `CLIENT_DISCONNECTED_BY_SERVER` | The server requested client reconnection |
+| `DISCONNECTED` | The current physical connection was cleaned up |
+| `TOKEN_INVALIDATED` | The server invalidated account tokens |
+| `TOKEN_REFRESHED` | OAuth tokens were refreshed and persisted |
+| `SERVER_ERROR` | An unsolicited server error was received |
+| `HEARTBEAT_START_FAILED` | The heartbeat loop could not start |
+| `HEARTBEAT_FAILED` | An active heartbeat failed |
+| `DEPTH_SUBSCRIBE_FAILED` | Depth subscription failed for an account |
+
+The current critical-event set is:
+
+```text
+SERVER_ERROR
+CLIENT_DISCONNECTED_BY_SERVER
+ACCOUNT_DISCONNECTED_BY_SERVER
+ACCOUNT_FATAL
+FATAL
+TOKEN_INVALIDATED
+TOKEN_REFRESHED
+DISCONNECTED
+HEARTBEAT_START_FAILED
+HEARTBEAT_FAILED
+```
+
+Expand critical-event list according to your need.
+
+## Linux deployment
+
+Linux is the validated architecture and test environment. A Linux VPS with reliable time synchronization and sufficient disk capacity is recommended. Resource requirements depend on account count, symbol count, payload rate, storage retention, and parser workload; measure them using your own feed rather than relying on a fixed estimate.
+
+### Example systemd service
+
+Adjust paths, user, and group for your server:
 
 ```ini
 [Unit]
-Description=cTrader Tick Recorder
+Description=cTrader Logical-Session Tick Recorder
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
-User=User
+User=tickrecorder
+Group=tickrecorder
 WorkingDirectory=/opt/tick-recorder
-ExecStart=/usr/bin/python3 -m tick_recorder.main record /opt/tick-recorder/config.json
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/tick-recorder/.venv/bin/python -m tick__recorder.main record /opt/tick-recorder/config.json
 Restart=on-failure
 RestartSec=10
+TimeoutStopSec=60
 StandardOutput=journal
 StandardError=journal
 
@@ -308,90 +489,116 @@ StandardError=journal
 WantedBy=multi-user.target
 ```
 
-Then:
+Save it as `/etc/systemd/system/tick-recorder.service`, then install and start it:
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable tick-recorder
-sudo systemctl start tick-recorder
-sudo journalctl -u tick-recorder -f   # follow logs
+sudo systemctl enable tick-recorder.service
+sudo systemctl start tick-recorder.service
+sudo journalctl -u tick-recorder.service -f
 ```
 
-### Backup
-The `data_dir` accumulates daily files. Back it up regularly. Each day's
-files are independent — easy to rsync to cold storage:
+The service user needs read/write access to `data_dir` and write access to `config.json` if token refresh persistence is enabled. Protect that configuration file because it contains OAuth secrets.
+
+### Backups
+
+Back up recorded data and configuration securely. Do not place unencrypted configuration backups in public or shared storage.
+
+Example data backup:
 
 ```bash
-rsync -avz /opt/tick-recorder/ticks/ user@backup:/backups/ticks/
+rsync -avz /opt/tick-recorder/ticks/ user@backup-host:/backups/ticks/
 ```
 
----
+Configuration backups contain secrets and should be encrypted and access-controlled.
+
+## Testing 
+
+**Current State:** Live and running on VPS.
+* **What's New:** Moving beyond the initial v1 happy-path prototype.
+* **Next Steps:** Comprehensive testing and edge-case validation are currently underway. Findings and further updates will be posted here soon.
+
 
 ## Troubleshooting
 
-### "login X is not on this access token"
-The `login` field in your config doesn't match any account on the
-access token. Regenerate the token at https://openapi.ctrader.com/,
-making sure to tick the right account on the consent screen.
+### `duplicate session keys`
 
-### "login X is live; set host to 'live' in the config"
-You put a live account in the config with `host: "demo"` (or vice versa).
-Fix the `host` field.
+Every session `key` must be unique because it identifies connection ownership, trading routes, and raw directories.
 
-### `no_spots` events appearing
-The account connected and subscribed but no spot events are arriving.
-Common causes:
-- Markets closed (weekend, holiday)
-- Wrong symbol names (check `meta/<label>/*.json` for the actual symbol list)
-- cTrader server issue (check https://status.spotware.com/)
+### `duplicate account labels`
 
-### `app_auth_failed`
-Wrong `client_id` / `client_secret`. Double-check at
-https://openapi.ctrader.com/apps.
+Account labels are global across the entire file, not merely unique inside one session. They also identify metadata, alerts, and risk ownership.
 
-### High CPU usage
-If you're recording many symbols across many accounts, the 1 Hz flusher
-might be doing too much work. Check:
-- `BUFFER_MAX_BYTES` in `storage/constants.py` (raise to 4 MB if needed)
-- Number of accounts (split across multiple processes if > 10)
+### `duplicate account assignments (environment, login)`
 
----
+The same broker account appears more than once. Remove the duplicate assignment rather than running two connections for the same account.
 
-## Development
+### `ACCOUNT_NOT_ON_TOKEN`
 
-### Running tests (when added)
+The configured login is not authorized by the supplied access token. Regenerate the token through the cTrader OAuth flow and select that account during consent.
 
-### Adding a new subcommand
-1. Add a function to `cli/commands.py` (e.g., `_run_trade(args)`).
-2. Add a subparser to `cli/parser.py` (`p_trade = subparsers.add_parser("trade", ...)`).
-3. Add a dispatch branch in `main.py`.
+### `ENVIRONMENT_MISMATCH`
 
-### Adding a new event type
-1. Call `storage.event("your_event_name", **fields)` from anywhere.
-2. If it's critical (errors, unexpected state), add it to `CRITICAL_EVENTS`
-   in `storage/storage.py`.
+The account's actual demo/live type differs from the owning session's `environment`. Move it to the correct session or correct that session's environment. Older error text may still refer to this setting as `host`.
 
-### Extending to a trading bot
-The recorder is the foundation. Next layers (planned):
-- `trading/` — order submission, position tracking, reconciliation
-- `risk/` — FTMO rule enforcement, position sizing, news blackout
-- `strategy/` — trend following, mean reversion, statistical arbitrage
-- `monitoring/` — alerts, metrics, dashboard publishing
+### `NO_CONFIGURED_SYMBOLS`
 
-Each layer will follow the same pattern: clean interfaces, no upward
-dependencies, independently testable.
+None of the configured names matched the broker's symbol list for that account. Symbol names are broker-specific; inspect the account metadata and use the exact broker names, including suffixes where required.
 
----
+### Repeated connection or heartbeat failures
+
+Check, in order:
+
+1. Network and DNS reachability from the Linux host.
+2. Open API application credentials.
+3. Account tokens and environment.
+4. System time synchronization.
+5. Whether the market is closed or in a rollover window.
+6. cTrader service status and broker-specific restrictions.
+
+A missing response after a network write is not automatically proof that the broker failed to process a request. This distinction becomes especially important for future order execution.
+
+## Security
+
+`config.json` contains application credentials and account OAuth tokens.
+
+- Never commit real credentials to GitHub.
+- Keep `config.json` and token backups out of public repositories.
+- Use restrictive filesystem permissions such as `chmod 600 config.json`.
+- Restrict the Linux service user to only the files and directories it needs.
+- Encrypt off-host configuration backups.
+- Rotate tokens if they are accidentally logged, committed, or shared.
+
+A minimal `.gitignore` starting point is:
+
+```gitignore
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+config.json
+config.json.bak
+config.json.tmp
+ticks/
+```
+
+The included `config.example.json` contains placeholders only and is safe to use as the repository template.
+
+## Current boundaries and known limitations
+- **Pre-TCP SDK limitation:** the bundled SDK's `stopService()` behavior does not prove that an in-progress pre-TCP connection attempt was halted. See [the session notes](tick__recorder/docs/session.md).
+- **Platform scope:** the architecture and tests are validated on Linux; other operating systems are not currently validated.
+
+## Development documentation
+
+Detailed implementation notes live alongside the package:
+
+- [Logical-session configuration](tick__recorder/docs/config.md)
+- [Connection and account lifecycle](tick__recorder/docs/session.md)
+- [Protocol and receive path](tick__recorder/docs/protocol.md)
+- [Buffered file writer](tick__recorder/docs/buffer_file.md)
+
+Long rationale is kept in these anchored notes rather than in large inline comments. When changing behavior, update the relevant note.
 
 ## License
 
-MIT License.
-
-You are free to use, copy, modify, and distribute this software for any purpose.
-
-However, the following components remain proprietary and are NOT included in this repository:
-
-Strategy engine (trend following, mean reversion, statistical arbitrage)
-Risk manager (Prop firm rule enforcement, position sizing)
-Backtest framework
-Recorded tick data
+Private. All rights reserved.

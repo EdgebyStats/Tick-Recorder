@@ -1,10 +1,8 @@
 **/__pycache__/
 /*.pyc
 
-tick_recorder/Extras/
-tick_recorder/main.py.bak
-
-config.json
-/tick_recorder/utils/time_utilsOld.py
-/tick_recorder/storage/buffered_fileOld.py
-/ticks
+/tests 
+/.ruff_cache 
+/.mypy_cache
+/ticks 
+/config.json

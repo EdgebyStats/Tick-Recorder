@@ -1,50 +1,66 @@
 {
+  "_comment1": "Session key is the logical identity; environment is only demo or live. Add more accounts to any session as needed.",
+  "_comment2": "For any other clarification. Read config.md in docs Folder", 
+  "telegram_bot_token": "telegram_bot_token",
+  "telegram_chat_id": "telegram_chat_id",
   "client_id": "ctrader_client_id",
   "client_secret": "ctrader_client_secret",
   "data_dir": "ticks",
-  "accounts": [
+  "sessions": [
     {
-      "label": "ftmo_free_trial",
-      "login": 978748484,
-      "host": "live",
-      "firm_timezone": "Europe/Prague",
-      "access_token": "ftmo_access_token",
-      "refresh_token": "ftmo_refresh_token",
-      "symbols": [
-        "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD",
-        "EURGBP", "GBPJPY", "AUDJPY",
-        "XAUUSD", "XAGUSD",
-        "US30.cash", "GER40.cash", "UK100.cash"
+      "key": "fx-live",
+      "environment": "live",
+      "strategy_group": "fx",
+      "accounts": [
+        {
+          "label": "fx_account_1",
+          "login": 1000001,
+          "firm_timezone": "Europe/Prague",
+          "access_token": "replace_with_access_token",
+          "refresh_token": "replace_with_refresh_token",
+          "symbols": [
+            "EURUSD",
+            "GBPUSD",
+            "USDJPY"
+          ]
+        }
       ]
     },
     {
-      "label": "IC_Markets_Demo",
-      "login": 167439783,
-      "host": "demo",
-      "firm_timezone": "Europe/Prague",
-      "access_token": "ic_access_token",
-      "refresh_token": "ic_refresh_token",
-      "symbols": [
-        "EURUSD", "GBPUSD", "USDJPY", "AUDUSD","USDCHF","USDCAD",
-        "EURGBP", "GBPJPY","AUDJPY",
-        "XAUUSD", "XAGUSD",
-        "US30", "DE40", "UK100","USTEC","US500",
-        "BTCUSD", "ETHUSD"
+      "key": "metals-demo",
+      "environment": "demo",
+      "strategy_group": "metals",
+      "accounts": [
+        {
+          "label": "metals_account_1",
+          "login": 1000002,
+          "firm_timezone": "Europe/Prague",
+          "access_token": "replace_with_access_token",
+          "refresh_token": "replace_with_refresh_token",
+          "symbols": [
+            "XAUUSD",
+            "XAGUSD"
+          ]
+        }
       ]
     },
     {
-      "label": "Papperstone_Demo",
-      "login": 5367733,
-      "host": "demo",
-      "firm_timezone": "Europe/Prague",
-      "access_token": "papper_access_token",
-      "refresh_token": "papper_refresh_token",
-      "symbols": [
-          "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD",
-          "EURGBP", "GBPJPY", "AUDJPY",
-          "XAUUSD", "XAGUSD",
-          "US30", "GER40","UK100","NAS100","US500",
-          "BTCUSD", "ETHUSD"
+      "key": "indices-demo",
+      "environment": "demo",
+      "strategy_group": "indices",
+      "accounts": [
+        {
+          "label": "indices_account_1",
+          "login": 1000003,
+          "firm_timezone": "Europe/Prague",
+          "access_token": "replace_with_access_token",
+          "refresh_token": "replace_with_refresh_token",
+          "symbols": [
+            "US30",
+            "GER40",
+            "UK100"
+          ]
+        }
       ]
     }
   ]

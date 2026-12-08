@@ -1,0 +1,18 @@
+[tool.ruff.lint]
+ignore = [
+    "PLR1711",  # Allow `return` / `return None` at the end of a function
+    "RET501",   # Allow `return None` when it's the only return value
+    "RET502",   # Allow bare `return` alongside `return <value>` (if you ever mix them)
+]
+
+[tool.mypy]
+python_version = "3.12" 
+warn_return_ay = true 
+warn_unused_ignores = true 
+check_untyped_defs = true 
+
+# Silence untyped 3rd-party libraries globally
+[[tool.mypy.overrides]]
+module = ["ctrader_open_api.*", "zope.*"]
+ignore_missing_imports = true
+
